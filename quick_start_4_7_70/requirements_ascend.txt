@@ -1,0 +1,14 @@
+decorator
+attrs
+psutil
+absl-py
+cloudpickle
+ml-dtypes
+scipy
+tornado
+getopts
+datamodel_code_generator
+setuptools
+numpy==1.26.0
+torch==2.5.1
+torch-npu==2.5.1
