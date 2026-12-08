@@ -34,7 +34,7 @@ args["grad_ckpt_num"]="160"
 args["exp_group"]=""
 args["ignore_cuda_oom"]="1"
 args["tensorboard_all_tasks"]="0"
-args["stop_when_end"]="0"
+args["stop_when_end"]="1"
 args["only_run_dataloader"]="0"
 args["eps"]="1e-6"
 args["inspect_iters"]="100"
@@ -113,7 +113,7 @@ fi
 
 
 
-GPUS_PER_NODE=$(nvidia-smi --query-gpu=gpu_name --format=csv,noheader | wc -l)
+GPUS_PER_NODE=$(ixsmi --query-gpu=gpu_name --format=csv,noheader | wc -l)
 # GPUS_PER_NODE=1
 echo "Using ${GPUS_PER_NODE} GPU each machine"
 
