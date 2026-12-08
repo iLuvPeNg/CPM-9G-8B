@@ -107,9 +107,10 @@ def _save_artifacts(
         f.write("done")
     
     # 等待所有进程都保存完毕, 不能用synchronize
+    expected_done = bmt.config["local_size"] if os.environ.get("FM9G_LOCAL_FS", "0") == "1" else bmt.world_size()
     if bmt.rank() == 0:
         while True:
-            if len(os.listdir(os.path.join(export_model_dir, "save_status"))) == bmt.world_size():
+            if len(os.listdir(os.path.join(export_model_dir, "save_status"))) >= expected_done:
                 break
             time.sleep(1)
         bmt.print_rank(f"All saved! Rank 0 Begin to merge dataset ckpt to {dataset_ckpt_path}/dataset_.data")
@@ -165,6 +166,7 @@ def export(
         _save_artifacts(
             model_state, dataloader, tokenizer, opt_state, global_step, args, model_config, log_ckpt, final_save
         )
+        bmt.synchronize()
 
 
 def load_model_ckpt(args, model):
