@@ -62,11 +62,13 @@ def _save_artifacts(
     if bmt.rank() == 0:
         torch.save(model_state, ckpt_path)
         bmt.print_rank(f"Save checkpoint successfully, ckpt file path: {ckpt_path}")
+    del model_state
+    gc.collect()
     torch.save(opt_state, opt_path)
     print(f"Save optimizer state successfully, opt file path: {opt_path}")
 
-    del model_state
     del opt_state
+    gc.collect()
 
     # 保存统计量
     if log_ckpt is not None:
@@ -149,7 +151,7 @@ def export(
         model_state = model.state_dict()
     else:
         model_state = bmt.store._save_to_rank0(model)
-    opt_state = deepcopy(optimizer.state_dict())
+    opt_state = deepcopy(optimizer.state_dict()) if async_save else optimizer.state_dict()
     model_config = model.config
 
     if async_save:
