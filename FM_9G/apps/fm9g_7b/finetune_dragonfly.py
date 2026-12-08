@@ -532,7 +532,8 @@ def pretrain(
     finally:
         pass
     
-    exporter.export(model, mixed_indexed_dataset, tokenizer, optimizer, -1, args, final_save=False)
+    if args.save is not None and not (args.train_iters % args.save_iters == 0 and args.stop_when_end == 1):
+        exporter.export(model, mixed_indexed_dataset, tokenizer, optimizer, -1, args, final_save=False)
 
 
 def convert_to_k_and_b(number):
