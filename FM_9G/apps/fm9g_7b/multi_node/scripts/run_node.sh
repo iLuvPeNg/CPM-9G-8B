@@ -1,22 +1,54 @@
 #!/usr/bin/env bash
-# Common 2-node worker entry script invoked by run_node0_137.sh and run_node1_145.sh
-# Runs INSIDE container pfl-9g-train-2node.
+# Universal node worker script executed INSIDE container on every node (node_rank 0..NNODES-1).
+# Auto-detects network interface (IFACE), GPU count (GPUS_PER_NODE), and active InfiniBand HCAs (IB_HCA).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${SCRIPT_DIR}/../env_2node.sh"
+source "${SCRIPT_DIR}/../env_cluster.sh"
 
-NODE_RANK="${NODE_RANK:?NODE_RANK must be set (0 or 1)}"
-IFACE="${IFACE:?IFACE must be set (ens1f0 on n137, bond0 on n145)}"
+NODE_RANK="${NODE_RANK:?NODE_RANK must be set (0..NNODES-1)}"
+NNODES="${NNODES:?NNODES must be set}"
+MASTER_ADDR="${MASTER_ADDR:?MASTER_ADDR must be set}"
+NODE_IP="${NODE_IP:-}"
+
+# Auto-detect network interface if IFACE is not explicitly given (pure Python stdlib, no iproute2 needed)
+detect_iface() {
+  if [[ -n "${IFACE:-}" ]]; then
+    echo "${IFACE}"
+    return 0
+  fi
+  python3 "${SCRIPT_DIR}/detect_net.py" --mode iface --ip "${NODE_IP}" --master "${MASTER_ADDR}"
+}
+
+# Auto-detect active InfiniBand HCAs if IB_HCA=auto
+detect_ib_hcas() {
+  if [[ "${IB_HCA}" != "auto" ]]; then
+    echo "${IB_HCA}"
+    return 0
+  fi
+  python3 "${SCRIPT_DIR}/detect_net.py" --mode hca
+}
+
+RESOLVED_IFACE="$(detect_iface)"
+if [[ -z "${RESOLVED_IFACE}" ]]; then
+  echo "ERROR: Could not auto-detect network interface on $(hostname). Specify iface in hosts.txt or IFACE=..." >&2
+  exit 1
+fi
+
+if [[ "${GPUS_PER_NODE}" == "auto" ]]; then
+  DETECTED_GPUS="$(ixsmi --query-gpu=gpu_name --format=csv,noheader | wc -l)"
+else
+  DETECTED_GPUS="${GPUS_PER_NODE}"
+fi
 
 declare -A args
-args["model_unique"]="7b_2node_32gpu"
-args["pretrained_model"]="${PRETRAINED_MODEL_2NODE}"
-args["tokenizer_path"]="${TOKENIZER_PATH_2NODE}"
-args["model_config"]="${MODEL_CONFIG_2NODE}"
-args["train_config"]="${TRAIN_CONFIG_2NODE}"
-args["dataset_config"]="${DATASET_CONFIG_2NODE}"
-args["n_gpus"]="${GPUS_PER_NODE}"
+args["model_unique"]="7b_${NNODES}node_$((NNODES * DETECTED_GPUS))gpu"
+args["pretrained_model"]="${PRETRAINED_MODEL_MULTI}"
+args["tokenizer_path"]="${TOKENIZER_PATH_MULTI}"
+args["model_config"]="${MODEL_CONFIG_MULTI}"
+args["train_config"]="${TRAIN_CONFIG_MULTI}"
+args["dataset_config"]="${DATASET_CONFIG_MULTI}"
+args["n_gpus"]="${DETECTED_GPUS}"
 args["nnodes"]="${NNODES}"
 args["master_addr"]="${MASTER_ADDR}"
 args["master_port"]="${MASTER_PORT}"
@@ -72,7 +104,7 @@ for ((i=0; i<${#raw_args[@]}; i++)); do
   fi
 done
 
-# Load defaults from dedicated 2-node train config JSON
+# Load defaults from multi-node train config JSON
 while read -r key value; do
   [[ -n "$key" ]] && args["$key"]="$value"
 done < <(python3 -c '
@@ -100,39 +132,56 @@ done
 export LD_LIBRARY_PATH="/usr/local/corex/lib64:/usr/local/corex/lib:${LD_LIBRARY_PATH:-}"
 export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS=1
-export NCCL_SOCKET_IFNAME="${IFACE}"
-export GLOO_SOCKET_IFNAME="${IFACE}"
+export NCCL_SOCKET_IFNAME="${RESOLVED_IFACE}"
+export GLOO_SOCKET_IFNAME="${RESOLVED_IFACE}"
 export FM9G_LOCAL_FS="${FM9G_LOCAL_FS:-1}"
 
 if [[ "${args["comm_mode"]}" == "ib" ]]; then
-  export NCCL_IB_DISABLE=0
-  export NCCL_IB_HCA="${IB_HCA}"
+  RESOLVED_HCAS="$(detect_ib_hcas)"
+  if [[ -n "${RESOLVED_HCAS}" ]]; then
+    export NCCL_IB_DISABLE=0
+    export NCCL_IB_HCA="${RESOLVED_HCAS}"
+  else
+    echo "WARN: [$(hostname)] No ACTIVE InfiniBand HCA detected, falling back to TCP (NCCL_IB_DISABLE=1)" >&2
+    export NCCL_IB_DISABLE=1
+  fi
 else
   export NCCL_IB_DISABLE=1
 fi
 
 MODEL_UNIQUE="${args["model_unique"]}"
-SAVE_DIR="${RUNTIME_2NODE_DIR}/output/checkpoints/${MODEL_UNIQUE}"
-LOG_DIR="${RUNTIME_2NODE_DIR}/output/logs/${MODEL_UNIQUE}"
-TB_DIR="${RUNTIME_2NODE_DIR}/output/tensorboard/${MODEL_UNIQUE}"
+SAVE_DIR="${RUNTIME_DIR}/output/checkpoints/${MODEL_UNIQUE}"
+LOG_DIR="${RUNTIME_DIR}/output/logs/${MODEL_UNIQUE}"
+TB_DIR="${RUNTIME_DIR}/output/tensorboard/${MODEL_UNIQUE}"
 mkdir -p "${SAVE_DIR}" "${LOG_DIR}" "${TB_DIR}"
 
-echo "========== 2-NODE TRAIN CONFIG (host=$(hostname), node_rank=${NODE_RANK}) =========="
-echo "fm9g_7b_dir=${FM9G_7B_DIR}"
-echo "nnodes=${args["nnodes"]} n_gpus=${args["n_gpus"]} master=${args["master_addr"]}:${args["master_port"]}"
-echo "iface=${IFACE} comm_mode=${args["comm_mode"]} NCCL_IB_DISABLE=${NCCL_IB_DISABLE} NCCL_IB_HCA=${NCCL_IB_HCA:-none}"
+# Resolve __DATA_DIR__ and __MULTI_NODE_DIR__ placeholders in dataset config if present
+RESOLVED_DATASET_CFG="${args["dataset_config"]}"
+if grep -qE '__DATA_DIR__|__MULTI_NODE_DIR__' "${args["dataset_config"]}"; then
+  RESOLVED_DATASET_CFG="${LOG_DIR}/dataset_resolved_rank${NODE_RANK}.json"
+  python3 -c '
+import sys
+src, dst, data_dir, mn_dir = sys.argv[1:5]
+txt = open(src).read().replace("__DATA_DIR__", data_dir).replace("__MULTI_NODE_DIR__", mn_dir)
+open(dst, "w").write(txt)
+' "${args["dataset_config"]}" "${RESOLVED_DATASET_CFG}" "${RUNTIME_DIR}/data" "${MULTI_NODE_DIR}"
+fi
+
+echo "========== MULTI-NODE WORKER (host=$(hostname), node_rank=${NODE_RANK}/${args["nnodes"]}) =========="
+echo "n_gpus=${args["n_gpus"]} total_gpus=$((args["nnodes"] * args["n_gpus"])) master=${args["master_addr"]}:${args["master_port"]}"
+echo "iface=${RESOLVED_IFACE} comm_mode=${args["comm_mode"]} NCCL_IB_DISABLE=${NCCL_IB_DISABLE} NCCL_IB_HCA=${NCCL_IB_HCA:-none}"
+echo "FM9G_LOCAL_FS=${FM9G_LOCAL_FS} runtime_dir=${RUNTIME_DIR}"
 echo "model_unique=${MODEL_UNIQUE} train_iters=${args["train_iters"]} save_iters=${args["save_iters"]} lr=${args["lr"]}"
 echo "model_config=${args["model_config"]}"
-echo "train_config=${args["train_config"]}"
-echo "dataset_config=${args["dataset_config"]}"
-echo "==================================================================================="
+echo "dataset_config=${RESOLVED_DATASET_CFG}"
+echo "============================================================================================"
 
 OPTS=()
 OPTS+=(--model-config "${args["model_config"]}")
 OPTS+=(--batch-size "${args["batch_size"]}")
 OPTS+=(--train-iters "${args["train_iters"]}")
 OPTS+=(--save-iters "${args["save_iters"]}")
-OPTS+=(--save-name "fm9g_2node_checkpoint")
+OPTS+=(--save-name "fm9g_multi_checkpoint")
 OPTS+=(--max-length "${args["max_length"]}")
 OPTS+=(--lr "${args["lr"]}")
 OPTS+=(--inspect-iters "${args["inspect_iters"]}")
@@ -171,12 +220,12 @@ if [[ "${args["dataloader"]}" == "indexed" ]]; then
   OPTS+=(--dataloader_prefetch_factor "${args["dataloader_prefetch_factor"]}")
 fi
 if [[ "${args["save"]}" == "True" ]]; then
-  OPTS+=(--save "${SAVE_DIR}/" --save-model "${RUNTIME_2NODE_DIR}/output/not_exist/${MODEL_UNIQUE}/")
+  OPTS+=(--save "${SAVE_DIR}/" --save-model "${RUNTIME_DIR}/output/not_exist/${MODEL_UNIQUE}/")
 fi
 
 OPTS+=(--log-dir "${LOG_DIR}")
 OPTS+=(--tensorboard "${TB_DIR}/")
-OPTS+=(--dataset "${args["dataset_config"]}")
+OPTS+=(--dataset "${RESOLVED_DATASET_CFG}")
 
 if [[ -n "${args["resume_ckpt"]}" ]]; then
   OPTS+=(--load "${SAVE_DIR}/${args["resume_ckpt"]}")

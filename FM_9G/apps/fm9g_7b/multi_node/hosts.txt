@@ -1,0 +1,19 @@
+# Cluster hostfile: one node per line (first non-comment line = node_rank 0 / MASTER_ADDR).
+# Format: <ip_or_hostname> [optional_network_iface]
+#
+# - Change IPs here when migrating to new machines.
+# - Add 2, 4, 8, or more lines to scale node count automatically (NNODES = line count).
+# - Network interface (e.g. ens1f0 / bond0 / eth0) is auto-detected on each node if omitted.
+#
+# Example 8-node cluster:
+#   10.31.10.101
+#   10.31.10.102
+#   10.31.10.103
+#   10.31.10.104
+#   10.31.10.105
+#   10.31.10.106
+#   10.31.10.107
+#   10.31.10.108
+
+10.31.10.137
+10.31.10.145
