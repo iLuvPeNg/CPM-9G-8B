@@ -1,0 +1,10 @@
+{
+    "pretrain": {
+        "train_iters": 100,
+        "batch_size": 1,
+        "max_length": 4096,
+        "n_gpus": 16,
+        "lr": 0.0001,
+        "save_iters": 100
+    }
+}
